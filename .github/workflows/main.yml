@@ -1,0 +1,156 @@
+name: Build Bazresyar 1.8.0 Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bazresyar-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Extract, validate and build Bazresyar 1.8.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Always prefer the exact uploaded release ZIP; do not accidentally build stale files.
+      - name: Select and extract current Bazresyar archive
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="Bazresyar-1.8.0-Android.zip"
+          PROJECT_DIR=""
+          if [[ -f "$ZIP_FILE" ]]; then
+            echo "Using current release archive: $ZIP_FILE"
+            rm -rf .bazresyar-release
+            mkdir -p .bazresyar-release
+            unzip -q "$ZIP_FILE" -d .bazresyar-release
+            while IFS= read -r settings_file; do
+              candidate="${settings_file%/settings.gradle}"
+              if [[ -f "$candidate/build.gradle" && -f "$candidate/app/build.gradle" && -f "$candidate/app/src/main/AndroidManifest.xml" && -f "$candidate/app/src/main/assets/index.html" ]]; then
+                PROJECT_DIR="$candidate"
+                break
+              fi
+            done < <(find .bazresyar-release -type f -name settings.gradle -print | sort)
+          else
+            echo "Current release ZIP not found; checking for an extracted Android project."
+            while IFS= read -r settings_file; do
+              candidate="${settings_file%/settings.gradle}"
+              [[ -n "$candidate" ]] || candidate="."
+              if [[ -f "$candidate/build.gradle" && -f "$candidate/app/build.gradle" && -f "$candidate/app/src/main/AndroidManifest.xml" && -f "$candidate/app/src/main/assets/index.html" ]]; then
+                PROJECT_DIR="$candidate"
+                break
+              fi
+            done < <(find . -type f -name settings.gradle -not -path './.git/*' -not -path './.bazresyar-release/*' -print | sort)
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo "ERROR: no valid Bazresyar Android project found. Upload Bazresyar-1.8.0-Android.zip to repository root."
+            find . -maxdepth 6 -type f -not -path './.git/*' | sort | head -240
+            exit 1
+          fi
+          PROJECT_DIR="${PROJECT_DIR#./}"
+          [[ -n "$PROJECT_DIR" ]] || PROJECT_DIR="."
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Selected Android project root: $PROJECT_DIR"
+          grep -q "versionName '1.8.0'" "$PROJECT_DIR/app/build.gradle"
+          grep -q 'versionCode 8' "$PROJECT_DIR/app/build.gradle"
+          test -s "$PROJECT_DIR/app/src/main/assets/index.html"
+          echo "Confirmed Bazresyar Android 1.8.0 (versionCode 8)."
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Set up Android SDK packages
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install Android 36 SDK and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then SDKMANAGER="$(find "$ANDROID_HOME" -type f -name sdkmanager -print -quit)"; fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then echo "ERROR: sdkmanager not found"; exit 1; fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-36|build-tools;36.0.0'
+
+      - name: Validate Android project and synchronized workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          bash scripts/validate.sh
+          cmp -s main.yml .github/workflows/main.yml
+          echo "Project and workflow validation passed."
+
+      - name: Build Bazresyar debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          java -version
+          gradle --version
+          set +e
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt ${attempt}/3 (max workers: 2)"
+            gradle --no-daemon --max-workers=2 --stacktrace --info --console=plain --warning-mode all assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build.log"
+            build_status=${PIPESTATUS[0]}
+            if [[ "$build_status" -eq 0 ]]; then set -e; break; fi
+            if ! grep -Eqi 'HTTP.*429|status code 429|Too Many Requests' "$GITHUB_WORKSPACE/gradle-build.log"; then
+              set -e; echo "Gradle failed for a reason other than Maven HTTP 429; stopping retries."; exit "$build_status"
+            fi
+            if [[ "$attempt" -eq 3 ]]; then set -e; echo "Maven HTTP 429 persisted after three attempts."; exit "$build_status"; fi
+            wait_seconds=$((attempt * 30)); echo "Maven HTTP 429 detected; waiting ${wait_seconds}s."; sleep "$wait_seconds"
+          done
+          set -e
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          file "$APK"
+          ls -lh "$APK"
+
+      - name: Upload Bazresyar APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bazresyar-1.8.0-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Gradle diagnostic log on failure
+        if: failure() && hashFiles('gradle-build.log') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bazresyar-1.8.0-gradle-diagnostics
+          path: gradle-build.log
+          if-no-files-found: warn
+          retention-days: 7
